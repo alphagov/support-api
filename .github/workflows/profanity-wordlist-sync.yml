@@ -36,40 +36,39 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Resolve source repository HEAD to a commit SHA
-        env:
-          GH_TOKEN: ${{ secrets.GOVUK_CI_GITHUB_API_TOKEN }}
-        run: |
-          set -euo pipefail
-          DEFAULT_BRANCH=$(gh api "repos/${SOURCE_REPO}" --jq .default_branch)
-          SOURCE_SHA=$(gh api "repos/${SOURCE_REPO}/branches/${DEFAULT_BRANCH}" --jq .commit.sha)
-          echo "SOURCE_SHA=${SOURCE_SHA}" >> "$GITHUB_ENV"
-          echo "SOURCE_DATE=$(gh api "repos/${SOURCE_REPO}/commits/${SOURCE_SHA}" --jq .commit.committer.date)" >> "$GITHUB_ENV"
+      - name: Check out watched files from the source repository
+        id: upstream
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          token: ${{ secrets.GOVUK_CI_GITHUB_API_TOKEN }}
+          path: upstream
+          sparse-checkout: |
+            ${{ env.WORDLIST_PATH }}
+            ${{ env.REQUIREMENTS_PATH }}
+            ${{ env.TRANSFORMS_PATH }}
+            ${{ env.PROCESSORS_PATH }}
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
 
-      - name: Fetch watched files at the pinned SHA
-        env:
-          SOURCE_TOKEN: ${{ secrets.GOVUK_CI_GITHUB_API_TOKEN }}
+      - name: Record the pinned SHA and sanity-check the fetched files
         run: |
           set -euo pipefail
-          base="https://raw.githubusercontent.com/${SOURCE_REPO}/${SOURCE_SHA}"
+          upstream_sha="${{ steps.upstream.outputs.commit }}"
+          echo "SOURCE_SHA=${upstream_sha}" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE=$(git -C upstream log -1 --format=%cI)" >> "$GITHUB_ENV"
+
           for path in "${WORDLIST_PATH}" "${REQUIREMENTS_PATH}" "${TRANSFORMS_PATH}" "${PROCESSORS_PATH}"; do
-            out="fetched_$(basename "$path")"
-            content_type=$(curl -fsS -H "Authorization: Bearer ${SOURCE_TOKEN}" -o "$out" -w '%{content_type}' "${base}/${path}")
-            case "$content_type" in
-              text/plain*) ;;
-              *) echo "::error::${path} returned content-type ${content_type}, expected text/plain — refusing to trust it"; exit 1 ;;
-            esac
-            [ -s "$out" ] || { echo "::error::${path} fetched empty"; exit 1; }
+            [ -s "upstream/${path}" ] || { echo "::error::${path} missing or empty at ${upstream_sha}"; exit 1; }
           done
 
-          # Guard against wiping the wordlist via a restructured upstream file.
           current_count=$(grep -c . config/profanity_filter/wordlist.txt || true)
-          fetched_count=$(grep -c . fetched_profane_words.txt || true)
+          fetched_count=$(grep -c . "upstream/${WORDLIST_PATH}" || true)
           if [ "${fetched_count}" -lt $((current_count * 19 / 20)) ]; then
             if [ "${{ inputs.override_shrinkage_guard }}" = "true" ]; then
               echo "::warning::shrinkage guard overridden: going from ${current_count} to ${fetched_count} words"
             else
-              echo "::error::fetched list has ${fetched_count} words vs ${current_count} currently (>5% shrinkage). Verify upstream and rerun with override_shrinkage _guard if intentional."
+              echo "::error::fetched list has ${fetched_count} words vs ${current_count} currently (>5% shrinkage). Verify upstream and rerun with override_shrinkage_guard if intentional."
               exit 1
             fi
           fi
@@ -78,15 +77,15 @@ jobs:
         id: drift
         run: |
           set -euo pipefail
-          upstream_pin=$(grep -E '^better-profanity==' fetched_requirements.txt | cut -d= -f3)
+          upstream_pin=$(grep -E '^better-profanity==' "upstream/${REQUIREMENTS_PATH}" | cut -d= -f3)
           vendored_pin=$(grep -E '^better_profanity_pin:' config/profanity_filter/wordlist.txt.origin.yml | awk '{print $2}')
-          transforms_sha=$(sha256sum fetched_transforms.py | cut -d' ' -f1)
-          processors_sha=$(sha256sum fetched_processors.py | cut -d' ' -f1)
+          transforms_sha=$(sha256sum "upstream/${TRANSFORMS_PATH}" | cut -d' ' -f1)
+          processors_sha=$(sha256sum "upstream/${PROCESSORS_PATH}" | cut -d' ' -f1)
           vendored_transforms=$(grep -E '^transforms_py_sha256:' config/profanity_filter/wordlist.txt.origin.yml | awk '{print $2}')
           vendored_processors=$(grep -E '^processors_py_sha256:' config/profanity_filter/wordlist.txt.origin.yml | awk '{print $2}')
 
           changes=""
-          cmp -s fetched_profane_words.txt config/profanity_filter/wordlist.txt || changes="${changes} wordlist"
+          cmp -s "upstream/${WORDLIST_PATH}" config/profanity_filter/wordlist.txt || changes="${changes} wordlist"
           [ "${upstream_pin}" = "${vendored_pin}" ] || changes="${changes} better-profanity-pin(${upstream_pin})"
           [ "${transforms_sha}" = "${vendored_transforms}" ] || changes="${changes} transforms.py"
           [ "${processors_sha}" = "${vendored_processors}" ] || changes="${changes} processors.py"
@@ -109,7 +108,7 @@ jobs:
         if: steps.drift.outputs.drifted == 'true'
         run: |
           set -euo pipefail
-          cp fetched_profane_words.txt config/profanity_filter/wordlist.txt
+          cp "upstream/${WORDLIST_PATH}" config/profanity_filter/wordlist.txt
 
           sidecar=config/profanity_filter/wordlist.txt.origin.yml
           today=$(date -u +%F)
