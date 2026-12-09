@@ -37,22 +37,24 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Resolve source repository HEAD to a commit SHA
+        env:
+          GH_TOKEN: ${{ secrets.GOVUK_CI_GITHUB_API_TOKEN }}
         run: |
           set -euo pipefail
           DEFAULT_BRANCH=$(gh api "repos/${SOURCE_REPO}" --jq .default_branch)
           SOURCE_SHA=$(gh api "repos/${SOURCE_REPO}/branches/${DEFAULT_BRANCH}" --jq .commit.sha)
           echo "SOURCE_SHA=${SOURCE_SHA}" >> "$GITHUB_ENV"
           echo "SOURCE_DATE=$(gh api "repos/${SOURCE_REPO}/commits/${SOURCE_SHA}" --jq .commit.committer.date)" >> "$GITHUB_ENV"
-        env:
-          GH_TOKEN: ${{ github.token }}
 
       - name: Fetch watched files at the pinned SHA
+        env:
+          SOURCE_TOKEN: ${{ secrets.GOVUK_CI_GITHUB_API_TOKEN }}
         run: |
           set -euo pipefail
           base="https://raw.githubusercontent.com/${SOURCE_REPO}/${SOURCE_SHA}"
           for path in "${WORDLIST_PATH}" "${REQUIREMENTS_PATH}" "${TRANSFORMS_PATH}" "${PROCESSORS_PATH}"; do
             out="fetched_$(basename "$path")"
-            content_type=$(curl -fsS -o "$out" -w '%{content_type}' "${base}/${path}")
+            content_type=$(curl -fsS -H "Authorization: Bearer ${SOURCE_TOKEN}" -o "$out" -w '%{content_type}' "${base}/${path}")
             case "$content_type" in
               text/plain*) ;;
               *) echo "::error::${path} returned content-type ${content_type}, expected text/plain — refusing to trust it"; exit 1 ;;
